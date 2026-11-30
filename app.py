@@ -1,4 +1,3 @@
-import io
 import os
 import pickle
 import streamlit as st
@@ -6,7 +5,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 st.set_page_config(
-    page_title="Text Generation Studio (.pkl)",
+    page_title="Text Generation Studio",
     page_icon="✨",
     layout="centered",
 )
@@ -30,93 +29,76 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-DEFAULT_PKL_PATH = "text_generation_model.pkl"
 
-
-class CPUUnpickler(pickle.Unpickler):
-    """يضمن فتح ملفات .pkl المحفوظة على GPU حتى لو الجهاز الحالي يعمل على CPU فقط."""
-    def find_class(self, module, name):
-        if module == "torch.storage" and name == "_load_from_bytes":
-            return lambda b: torch.load(io.BytesIO(b), map_location="cpu", weights_only=False)
-        return super().find_class(module, name)
-
-
-def load_bundle_from_bytes(raw_bytes: bytes):
+@st.cache_resource(show_spinner="جاري تجهيز وتشغيل ملف الموديل تلقائياً...")
+def load_or_build_pkl_model(model_name: str):
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    bundle = CPUUnpickler(io.BytesIO(raw_bytes)).load()
-    if isinstance(bundle, dict) and "model" in bundle and "tokenizer" in bundle:
+    default_pkl = "text_generation_model.pkl"
+    auto_pkl = f"model_{model_name.replace('/', '_')}.pkl"
+
+    # إذا كان ملف text_generation_model.pkl موجوداً في المشروع أو تم إنشاؤه مسبقاً على السيرفر يقرأه مباشرة
+    target_pkl = default_pkl if os.path.exists(default_pkl) else auto_pkl
+
+    if os.path.exists(target_pkl):
+        with open(target_pkl, "rb") as f:
+            bundle = pickle.load(f)
         tokenizer = bundle["tokenizer"]
         model = bundle["model"].to(device)
-        model_name = bundle.get("model_name", "Loaded from .pkl")
     else:
-        model = bundle.to(device)
-        model_name = getattr(getattr(model, "config", None), "_name_or_path", "distilgpt2")
         tokenizer = AutoTokenizer.from_pretrained(model_name)
+        model = AutoModelForCausalLM.from_pretrained(model_name)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        model.config.pad_token_id = tokenizer.pad_token_id
+        model.eval()
+
+        # بناء وحفظ ملف الـ .pkl تلقائياً داخل المشروع ليعمل مباشرة دون أي رفع يدوي
+        with open(auto_pkl, "wb") as f:
+            pickle.dump(
+                {
+                    "model_name": model_name,
+                    "tokenizer": tokenizer,
+                    "model": model,
+                },
+                f,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+        target_pkl = auto_pkl
+        model = model.to(device)
 
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     model.config.pad_token_id = tokenizer.pad_token_id
     model.eval()
-    return tokenizer, model, device, model_name
-
-
-@st.cache_resource(show_spinner="جاري قراءة ملف الموديل (.pkl)...")
-def load_local_pkl(pkl_path: str):
-    with open(pkl_path, "rb") as f:
-        return load_bundle_from_bytes(f.read())
-
-
-@st.cache_resource(show_spinner="جاري تحميل الموديل الاحتياطي...")
-def load_hf_fallback(model_name: str):
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForCausalLM.from_pretrained(model_name).to(device)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    model.config.pad_token_id = tokenizer.pad_token_id
-    model.eval()
-    return tokenizer, model, device, model_name
+    return tokenizer, model, device, target_pkl
 
 
 st.title("✨ Simple Text Generation App")
-st.caption("يشتغل مباشرة بملف `text_generation_model.pkl` المستخرج من Colab (أو برفعه من القائمة الجانبية)")
+st.caption("ادخل الـ Corpus ⬅️ شوف الـ Tokenization ⬅️ استلم الـ Output المولّد مباشرة")
 
 # ---------------- Sidebar Settings ----------------
 with st.sidebar:
-    st.header("📦 مصدر الموديل (.pkl)")
-    uploaded_pkl = st.file_uploader(
-        "ارفع ملف الموديل (.pkl) أو ضعه بجانب app.py باسم text_generation_model.pkl",
-        type=["pkl"],
+    st.header("⚙️ إعدادات الموديل")
+    model_choice = st.selectbox(
+        "اختر الموديل",
+        options=[
+            "distilgpt2",
+            "gpt2",
+            "aubmindlab/aragpt2-base",
+        ],
+        index=0,
+        help="distilgpt2 و gpt2 للإنجليزي، و aragpt2-base للعربي",
     )
 
-    local_pkl_exists = os.path.exists(DEFAULT_PKL_PATH)
-
-    if uploaded_pkl is None and not local_pkl_exists:
-        fallback_choice = st.selectbox(
-            "أو جرب موديل جاهز مؤقتاً لحين وضع ملف الـ .pkl",
-            options=["distilgpt2", "gpt2", "aubmindlab/aragpt2-base"],
-            index=0,
-        )
-    else:
-        fallback_choice = "distilgpt2"
-
-    st.header("⚙️ إعدادات التوليد")
     max_new_tokens = st.slider("عدد الرموز المولّدة (Max New Tokens)", 15, 150, 50, 5)
     temperature = st.slider("درجة التنوع (Temperature)", 0.2, 1.3, 0.7, 0.1)
     show_details = st.checkbox("عرض خطوات الـ Tokenization والـ Input/Output", value=True)
 
-if uploaded_pkl is not None:
-    tokenizer, model, device, active_model_name = load_bundle_from_bytes(uploaded_pkl.getvalue())
-    st.sidebar.success(f"شغال من الملف المرفوع: {uploaded_pkl.name} ({active_model_name})")
-elif local_pkl_exists:
-    tokenizer, model, device, active_model_name = load_local_pkl(DEFAULT_PKL_PATH)
-    st.sidebar.success(f"شغال تلقائياً من: {DEFAULT_PKL_PATH} ({active_model_name})")
-else:
-    tokenizer, model, device, active_model_name = load_hf_fallback(fallback_choice)
-    st.sidebar.info(f"وضع تجريبي ({active_model_name}) — ضع {DEFAULT_PKL_PATH} بجوار الكود للتشغيل المباشر.")
+tokenizer, model, device, active_pkl_file = load_or_build_pkl_model(model_choice)
+st.sidebar.success(f"✅ شغال مباشرة من داخل المشروع ({active_pkl_file})")
 
 # ---------------- Sample Prompts ----------------
-is_arabic = "aragpt2" in str(active_model_name).lower()
+is_arabic = "aragpt2" in model_choice.lower()
 samples = (
     [
         "الذكاء الاصطناعي يساعد المطورين في بناء تطبيقات",
@@ -131,11 +113,13 @@ samples = (
     ]
 )
 
-if "corpus_input" not in st.session_state or st.session_state.get("last_model") != active_model_name:
+if "corpus_input" not in st.session_state or st.session_state.get("last_model") != model_choice:
     st.session_state["corpus_input"] = samples[0]
-    st.session_state["last_model"] = active_model_name
+    st.session_state["last_model"] = model_choice
 
 st.subheader("1️⃣ إدخال النص (Corpus)")
+st.caption("اكتب بداية الجملة بنفسك أو اضغط على مثال جاهز:")
+
 cols = st.columns(3)
 for idx, sample_text in enumerate(samples):
     if cols[idx].button(f"مثال {idx + 1}", use_container_width=True):
